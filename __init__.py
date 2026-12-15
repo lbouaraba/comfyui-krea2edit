@@ -168,7 +168,10 @@ def _fit_encode_image(image, vae, H, W, cache, key, fit_mode="crop"):
 
 
 def _ref_attn_bias(boosts, boost_mask, txtlen, slens, tgtlen, mask_hw, device, dtype):
-    """Additive attention-logit bias on the [text | refs... | target] sequence.
+    """Additive attention-logit bias on the [text | refs... | target] sequence, for the
+    target rows (text/ref rows are unbiased). Every target row gets the same values, so
+    this is a single (1, 1, 1, L) row: the full (L, L) matrix grows with the square of
+    the resolution, 8 GiB in bf16 at 8 MP with one reference.
 
     boosts: per-ref factor on target->ref attention, aligned with the source blocks
     (last entry = last ref = the subject by workflow convention). Equivalent to
@@ -180,9 +183,8 @@ def _ref_attn_bias(boosts, boost_mask, txtlen, slens, tgtlen, mask_hw, device, d
     offs = [txtlen]
     for sl in slens:
         offs.append(offs[-1] + sl)
-    rows0 = offs[-1]
-    L = rows0 + tgtlen
-    bias = torch.zeros(1, 1, L, L, device=device, dtype=dtype)
+    L = offs[-1] + tgtlen
+    bias = torch.zeros(1, 1, 1, L, device=device, dtype=dtype)
     for i, b in enumerate(boosts):
         if b == 1.0:
             continue
@@ -195,8 +197,37 @@ def _ref_attn_bias(boosts, boost_mask, txtlen, slens, tgtlen, mask_hw, device, d
             cols = off + torch.nonzero(mask.reshape(-1) > 0.5, as_tuple=True)[0].to(device)
         else:
             cols = torch.arange(off, off + sl, device=device)
-        bias[:, :, rows0:, cols] = math.log(max(b, 1e-4))
+        bias[..., cols] = math.log(max(b, 1e-4))
     return bias
+
+
+def _boost_attention_override(bias, rows0, backend=None, previous=None):
+    """`optimized_attention_override` applying _ref_attn_bias to the target rows only:
+    text/ref queries (rows < rows0) run without it, target queries with the one-row bias.
+
+    backend:  attention function selected on the model ("Model Attention Backend" node);
+              ComfyUI skips it when an override is installed, so it is called from here.
+    previous: override that was already installed, still called for both parts.
+    """
+    def call(func, *args, **kwargs):
+        if previous is not None:
+            return previous(func, *args, **kwargs)
+        return (backend or func)(*args, **kwargs)
+
+    def override(func, q, k, v, heads, mask=None, **kwargs):
+        head_mask, tail_mask = None, bias
+        if mask is not None:   # e.g. set by an attn1_patch: keep it, add the boost on top
+            if mask.dtype == torch.bool:
+                mask = torch.zeros_like(mask, dtype=bias.dtype).masked_fill_(~mask, float("-inf"))
+            if mask.ndim == 3:
+                mask = mask.unsqueeze(1)
+            per_row = mask.shape[-2] > 1
+            head_mask = mask[..., :rows0, :] if per_row else mask
+            tail_mask = (mask[..., rows0:, :] if per_row else mask) + bias
+        head = call(func, q[:, :, :rows0], k, v, heads, mask=head_mask, **kwargs)
+        tail = call(func, q[:, :, rows0:], k, v, heads, mask=tail_mask, **kwargs)
+        return torch.cat((head, tail), dim=2 if kwargs.get("skip_output_reshape") else 1)
+    return override
 
 
 def krea2_edit_forward(m, x, timesteps, context, src_latent, transformer_options,
@@ -279,8 +310,15 @@ def krea2_edit_forward(m, x, timesteps, context, src_latent, transformer_options
                                    [si.shape[1] for si in src_imgs], tgtlen,
                                    src_grids, combined.device, combined.dtype)
 
+    if attn_bias is not None:
+        transformer_options = transformer_options.copy()
+        previous = transformer_options.get("optimized_attention_override")
     for block in m.blocks:
-        combined = block(combined, tvec, freqs, attn_bias, transformer_options=transformer_options)
+        if attn_bias is not None:
+            selected = getattr(block.attn, "comfy_attention", None)   # absent on older ComfyUI
+            transformer_options["optimized_attention_override"] = _boost_attention_override(
+                attn_bias, txtlen + srclen, getattr(selected, "function", None), previous)
+        combined = block(combined, tvec, freqs, None, transformer_options=transformer_options)
 
     final = m.last(combined, t)
     out = final[:, txtlen + srclen: txtlen + srclen + tgtlen, :]         # target tokens only
